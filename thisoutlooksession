@@ -1,6 +1,14 @@
 Option Explicit
 
 ' ==========================================
+' ThisOutlookSession - 純事件監聽與調度中心
+' 說明：僅負責監控資料夾事件，實際處理邏輯委派給各 Module
+'   - 附件下載 → Module2.ProcessEmailAttachments
+'   - 庫存檢查 → Module1.Check_Realtek_Auto
+' 更新日期：2026/02/12
+' ==========================================
+
+' ==========================================
 ' 宣告事件變數，用於監控特定資料夾的項目新增事件
 ' ==========================================
 Private WithEvents colPOBacklogItems As Outlook.items
@@ -13,7 +21,7 @@ Private WithEvents colShippingRaymxItems As Outlook.items
 Public Sub StartMonitoringManually()
     ' 1. 初始化監控
     Call Application_Startup
-    
+
     ' 2. 顯示訊息
     MsgBox "監控已啟動！" & vbCrLf & vbCrLf & _
            "系統正在監控以下資料夾：" & vbCrLf & _
@@ -33,142 +41,63 @@ Private Sub Application_Startup()
     Dim objFolderPO As Outlook.folder
     Dim objFolderRealtekShip As Outlook.folder
     Dim objFolderRaymxShip As Outlook.folder
-    
+
     ' 取得 MAPI 命名空間
     Set objNS = Application.GetNamespace("MAPI")
-    
+
     ' 取得預設收件匣
     Set objInbox = objNS.GetDefaultFolder(olFolderInbox)
-    
+
     ' ==========================================
     ' 設定監控：PO Backlog
     ' ==========================================
     On Error Resume Next
     Set objFolderPO = objInbox.Folders("PO Backlog")
     On Error GoTo 0
-    
+
     If Not objFolderPO Is Nothing Then
         Set colPOBacklogItems = objFolderPO.items
     Else
         MsgBox "找不到 'PO Backlog' 資料夾，請確認名稱是否正確。", vbExclamation, "警告"
     End If
-    
+
     ' ==========================================
     ' 設定監控：Shipping Notice-Realtek
     ' ==========================================
     On Error Resume Next
     Set objFolderRealtekShip = objInbox.Folders("Shipping Notice-Realtek")
     On Error GoTo 0
-    
+
     If Not objFolderRealtekShip Is Nothing Then
         Set colShippingRealtekItems = objFolderRealtekShip.items
     Else
         MsgBox "找不到 'Shipping Notice-Realtek' 資料夾，請確認名稱是否正確。", vbExclamation, "警告"
     End If
-    
+
     ' ==========================================
     ' 設定監控：Shipping Notice-Raymx
     ' ==========================================
     On Error Resume Next
     Set objFolderRaymxShip = objInbox.Folders("Shipping Notice-Raymx")
     On Error GoTo 0
-    
+
     If Not objFolderRaymxShip Is Nothing Then
         Set colShippingRaymxItems = objFolderRaymxShip.items
     Else
         MsgBox "找不到 'Shipping Notice-Raymx' 資料夾，請確認名稱是否正確。", vbExclamation, "警告"
     End If
-    
+
     ' ==========================================
-    ' 執行回溯檢查 (補下載過去 5 天的 .xlsx 檔案)
+    ' 執行回溯檢查 (委派給 Module2)
     ' ==========================================
     Call CheckHistoryForMissingAttachments
-    
+
     ' 清理物件
     Set objFolderRaymxShip = Nothing
     Set objFolderRealtekShip = Nothing
     Set objFolderPO = Nothing
     Set objInbox = Nothing
     Set objNS = Nothing
-End Sub
-
-' ==========================================
-' 回溯檢查過去 5 天的信件
-' ==========================================
-Private Sub CheckHistoryForMissingAttachments()
-    Dim objNS As Outlook.NameSpace
-    Dim objInbox As Outlook.folder
-    Dim objFolderPO As Outlook.folder
-    Dim objFolderRealtekShip As Outlook.folder
-    Dim objFolderRaymxShip As Outlook.folder
-    
-    Set objNS = Application.GetNamespace("MAPI")
-    Set objInbox = objNS.GetDefaultFolder(olFolderInbox)
-    
-    ' 檢查 PO Backlog（過去 5 天）
-    On Error Resume Next
-    Set objFolderPO = objInbox.Folders("PO Backlog")
-    If Not objFolderPO Is Nothing Then
-        ProcessFolderHistory objFolderPO, "C:\Users\User\Documents\PO Backlog", 5
-    End If
-    
-    ' 檢查 Shipping Notice-Realtek（過去 5 天）
-    Set objFolderRealtekShip = objInbox.Folders("Shipping Notice-Realtek")
-    If Not objFolderRealtekShip Is Nothing Then
-        ProcessFolderHistory objFolderRealtekShip, "C:\Users\User\Documents\Shipping Notice", 5
-    End If
-    
-    ' 檢查 Shipping Notice-Raymx（過去 5 天）
-    Set objFolderRaymxShip = objInbox.Folders("Shipping Notice-Raymx")
-    If Not objFolderRaymxShip Is Nothing Then
-        ProcessFolderHistory objFolderRaymxShip, "C:\Users\User\Documents\Shipping Notice", 5
-    End If
-    On Error GoTo 0
-    
-    ' 清理物件
-    Set objFolderRaymxShip = Nothing
-    Set objFolderRealtekShip = Nothing
-    Set objFolderPO = Nothing
-    Set objInbox = Nothing
-    Set objNS = Nothing
-End Sub
-
-' ==========================================
-' 處理單一資料夾的歷史信件
-' ==========================================
-Private Sub ProcessFolderHistory(objFolder As Outlook.folder, savePath As String, days As Integer)
-    Dim sortedItems As Outlook.items
-    Dim Item As Object
-    Dim objMailItem As Outlook.mailItem
-    Dim i As Long
-    Dim cutoffDate As Date
-    
-    ' 設定截止日期 (現在時間往前推 N 天)
-    cutoffDate = DateAdd("d", -days, Now)
-    
-    ' 取得資料夾項目並按接收時間倒序排列 (從最新的開始)
-    Set sortedItems = objFolder.items
-    sortedItems.Sort "[ReceivedTime]", True
-    
-    For i = 1 To sortedItems.count
-        Set Item = sortedItems(i)
-        
-        ' 確保是信件
-        If TypeOf Item Is Outlook.mailItem Then
-            Set objMailItem = Item
-            
-            ' 如果信件時間早於截止日期，因為已排序，後面都不用看了，直接跳出
-            If objMailItem.ReceivedTime < cutoffDate Then Exit For
-            
-            ' 呼叫存檔函數（只下載 .xlsx）
-            ProcessEmailAttachments objMailItem, savePath
-        End If
-    Next i
-    
-    ' 清理物件
-    Set objMailItem = Nothing
-    Set Item = Nothing
-    Set sortedItems = Nothing
 End Sub
 
 ' ==========================================
@@ -177,22 +106,20 @@ End Sub
 Private Sub colPOBacklogItems_ItemAdd(ByVal Item As Object)
     Dim savePath As String
     savePath = "C:\Users\User\Documents\PO Backlog"
-    ProcessEmailAttachments Item, savePath
+    Call ProcessEmailAttachments(Item, savePath)
 End Sub
 
 ' ==========================================
 ' 事件 2: 當 Shipping Notice-Realtek 資料夾收到新信件時觸發
-' 修改說明：在此處加入了庫存異常檢查的呼叫
 ' ==========================================
 Private Sub colShippingRealtekItems_ItemAdd(ByVal Item As Object)
     Dim savePath As String
     savePath = "C:\Users\User\Documents\Shipping Notice"
-    
-    ' 1. 維持原有功能：下載附件
-    ProcessEmailAttachments Item, savePath
-    
-    ' 2. 新增功能：執行庫存異常檢查 (呼叫 Module1 中的 Check_Realtek_Auto)
-    ' 確保 Item 是信件類型才執行，避免錯誤
+
+    ' 1. 下載附件 (委派給 Module2)
+    Call ProcessEmailAttachments(Item, savePath)
+
+    ' 2. 庫存異常檢查 (委派給 Module1)
     If TypeOf Item Is Outlook.mailItem Then
         Call Check_Realtek_Auto(Item)
     End If
@@ -204,79 +131,5 @@ End Sub
 Private Sub colShippingRaymxItems_ItemAdd(ByVal Item As Object)
     Dim savePath As String
     savePath = "C:\Users\User\Documents\Shipping Notice"
-    ProcessEmailAttachments Item, savePath
+    Call ProcessEmailAttachments(Item, savePath)
 End Sub
-
-' ==========================================
-' 共用函數: 處理附件儲存邏輯
-' 重點：只下載 .xlsx 格式的附件
-' ==========================================
-Sub ProcessEmailAttachments(Item As Object, strPath As String)
-    Dim objMail As Outlook.mailItem
-    Dim objAtt As Outlook.Attachment
-    Dim strFileName As String
-    Dim strFullFilePath As String
-    Dim fso As Object
-    
-    ' 確保路徑結尾有反斜線
-    If Right(strPath, 1) <> "\" Then strPath = strPath & "\"
-    
-    Set fso = CreateObject("Scripting.FileSystemObject")
-    
-    ' 檢查目標資料夾是否存在，若不存在則建立
-    If Not fso.FolderExists(strPath) Then
-        On Error Resume Next
-        fso.CreateFolder strPath
-        If Err.Number <> 0 Then
-            Debug.Print "無法建立資料夾: " & strPath & " - " & Err.Description
-            Exit Sub
-        End If
-        On Error GoTo 0
-    End If
-    
-    ' 確保是郵件項目
-    If TypeOf Item Is Outlook.mailItem Then
-        Set objMail = Item
-        
-        ' 檢查是否有附件
-        If objMail.Attachments.count > 0 Then
-            ' 遍歷所有附件
-            For Each objAtt In objMail.Attachments
-                strFileName = objAtt.fileName
-                
-                ' ==========================================
-                ' 關鍵篩選：只處理 .xlsx 檔案
-                ' ==========================================
-                If LCase(Right(strFileName, 5)) = ".xlsx" Then
-                    strFullFilePath = strPath & strFileName
-                    
-                    ' 檢查檔案是否已存在
-                    If Not fso.FileExists(strFullFilePath) Then
-                        ' 檔案不存在，執行下載
-                        On Error Resume Next
-                        objAtt.SaveAsFile strFullFilePath
-                        
-                        If Err.Number = 0 Then
-                            Debug.Print "已下載: " & strFileName & " → " & strPath
-                        Else
-                            Debug.Print "儲存失敗: " & strFileName & " - " & Err.Description
-                        End If
-                        On Error GoTo 0
-                    Else
-                        ' 檔案已存在，跳過
-                        Debug.Print "跳過（已存在）: " & strFileName
-                    End If
-                Else
-                    ' 不是 .xlsx 檔案，跳過
-                    Debug.Print "跳過（非xlsx）: " & strFileName
-                End If
-            Next objAtt
-        End If
-    End If
-    
-    ' 清理物件
-    Set fso = Nothing
-    Set objAtt = Nothing
-    Set objMail = Nothing
-End Sub
-
