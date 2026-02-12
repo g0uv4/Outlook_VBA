@@ -133,3 +133,4 @@ Private Sub colShippingRaymxItems_ItemAdd(ByVal Item As Object)
     savePath = "C:\Users\User\Documents\Shipping Notice"
     Call ProcessEmailAttachments(Item, savePath)
 End Sub
+
