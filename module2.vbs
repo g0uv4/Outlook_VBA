@@ -25,13 +25,16 @@ Public Sub CheckHistoryForMissingAttachments()
     Set objFolderPO = objInbox.Folders("PO Backlog")
     If Not objFolderPO Is Nothing Then
         ProcessFolderHistory objFolderPO, "C:\Users\User\Documents\PO Backlog", 5
+        ProcessFolderHistory objFolderPO, "\\192.168.1.235\會議記錄\B2000\Shipping Notice & PO Backlog\PO Backlog", 5
     End If
 
     ' 檢查 Shipping Notice-Realtek（過去 5 天）
     Set objFolderRealtekShip = objInbox.Folders("Shipping Notice-Realtek")
     If Not objFolderRealtekShip Is Nothing Then
         ProcessFolderHistory objFolderRealtekShip, "C:\Users\User\Documents\Shipping Notice", 5
+        ProcessFolderHistory objFolderRealtekShip, "\\192.168.1.235\會議記錄\B2000\Shipping Notice & PO Backlog\Shipping Notice", 5
     End If
+    
 
     ' 檢查 Shipping Notice-Raymx（過去 5 天）
     Set objFolderRaymxShip = objInbox.Folders("Shipping Notice-Raymx")
@@ -40,7 +43,7 @@ Public Sub CheckHistoryForMissingAttachments()
     End If
     On Error GoTo 0
 
-    ' 清理物件
+    ' 清理物件C
     Set objFolderRaymxShip = Nothing
     Set objFolderRealtekShip = Nothing
     Set objFolderPO = Nothing
