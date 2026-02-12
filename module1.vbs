@@ -282,4 +282,3 @@ CalcError:
     IsDateCodeTooOld = False
     calcDateStr = "格式錯誤"
 End Function
-
