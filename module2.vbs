@@ -1,161 +1,265 @@
 Option Explicit
 
 ' ==========================================
-' 模組名稱：附件下載與歷史回溯模組
-' 說明：負責 .xlsx 附件的下載儲存、重複檢查、歷史補下載
-' 更新日期：2026/02/12
+' Module2 - Outlook 附件自動下載模組
+' 功能：
+'   1. 回補最近 N 天內漏抓的 .xlsx 附件
+'   2. 處理新進郵件時，自動下載 .xlsx 附件
+' 說明：
+'   - 由 ThisOutlookSession 呼叫
+'   - 已存在的同名檔案不覆蓋，直接跳過
+' 更新日期：2026/04/01
 ' ==========================================
 
+Private Const HISTORY_LOOKBACK_DAYS As Long = 5
+Private Const FOLDER_PO_BACKLOG As String = "PO Backlog"
+Private Const FOLDER_SHIPPING_REALTEK As String = "Shipping Notice-Realtek"
+Private Const FOLDER_SHIPPING_RAYMX As String = "Shipping Notice-Raymx"
+
+Private Const SAVE_PATH_PO_BACKLOG As String = "C:\Users\User\Documents\[VBA]PO Backlog"
+Private Const SAVE_PATH_SHIPPING As String = "C:\Users\User\Documents\[VBA]Shipping Notice"
+
 ' ==========================================
-' 回溯檢查過去 N 天的信件，補下載遺漏的 .xlsx 附件
+' 啟動時回補最近 N 天內的 .xlsx 附件
 ' 由 ThisOutlookSession.Application_Startup() 呼叫
 ' ==========================================
 Public Sub CheckHistoryForMissingAttachments()
     Dim objNS As Outlook.NameSpace
-    Dim objInbox As Outlook.folder
-    Dim objFolderPO As Outlook.folder
-    Dim objFolderRealtekShip As Outlook.folder
-    Dim objFolderRaymxShip As Outlook.folder
+    Dim objInbox As Outlook.Folder
+    Dim objFolderPO As Outlook.Folder
+    Dim objFolderRealtekShip As Outlook.Folder
+    Dim objFolderRaymxShip As Outlook.Folder
+    Dim fso As Object
 
+    On Error GoTo ErrorHandler
+
+    ' 單次建立 FSO，整批重用，避免在每個資料夾/每封郵件反覆建立 COM 物件
+    Set fso = CreateObject("Scripting.FileSystemObject")
     Set objNS = Application.GetNamespace("MAPI")
     Set objInbox = objNS.GetDefaultFolder(olFolderInbox)
 
-    ' 檢查 PO Backlog（過去 5 天）
-    On Error Resume Next
-    Set objFolderPO = objInbox.Folders("PO Backlog")
+    ' PO Backlog
+    Set objFolderPO = GetChildFolder(objInbox, FOLDER_PO_BACKLOG)
     If Not objFolderPO Is Nothing Then
-        ProcessFolderHistory objFolderPO, "C:\Users\User\Documents\PO Backlog", 5
+        ProcessFolderHistory objFolderPO, SAVE_PATH_PO_BACKLOG, HISTORY_LOOKBACK_DAYS, fso
     End If
 
-    ' 檢查 Shipping Notice-Realtek（過去 5 天）
-    Set objFolderRealtekShip = objInbox.Folders("Shipping Notice-Realtek")
+    ' Shipping Notice-Realtek
+    Set objFolderRealtekShip = GetChildFolder(objInbox, FOLDER_SHIPPING_REALTEK)
     If Not objFolderRealtekShip Is Nothing Then
-        ProcessFolderHistory objFolderRealtekShip, "C:\Users\User\Documents\Shipping Notice", 5
+        ProcessFolderHistory objFolderRealtekShip, SAVE_PATH_SHIPPING, HISTORY_LOOKBACK_DAYS, fso
     End If
 
-    ' 檢查 Shipping Notice-Raymx（過去 5 天）
-    Set objFolderRaymxShip = objInbox.Folders("Shipping Notice-Raymx")
+    ' Shipping Notice-Raymx
+    Set objFolderRaymxShip = GetChildFolder(objInbox, FOLDER_SHIPPING_RAYMX)
     If Not objFolderRaymxShip Is Nothing Then
-        ProcessFolderHistory objFolderRaymxShip, "C:\Users\User\Documents\Shipping Notice", 5
+        ProcessFolderHistory objFolderRaymxShip, SAVE_PATH_SHIPPING, HISTORY_LOOKBACK_DAYS, fso
     End If
-    On Error GoTo 0
 
-    ' 清理物件
+CleanExit:
     Set objFolderRaymxShip = Nothing
     Set objFolderRealtekShip = Nothing
     Set objFolderPO = Nothing
     Set objInbox = Nothing
     Set objNS = Nothing
+    Set fso = Nothing
+    Exit Sub
+
+ErrorHandler:
+    Debug.Print "CheckHistoryForMissingAttachments error: " & Err.Description
+    Resume CleanExit
 End Sub
 
 ' ==========================================
-' 處理單一資料夾的歷史信件
+' 高效處理單一資料夾的歷史郵件
+' 做法：
+'   1. 先用 Restrict 篩出最近 N 天郵件
+'   2. 再依 ReceivedTime 由新到舊處理
+' 這樣比先排序整個資料夾再逐封掃描更快
 ' ==========================================
-Private Sub ProcessFolderHistory(objFolder As Outlook.folder, savePath As String, days As Integer)
-    Dim sortedItems As Outlook.items
-    Dim Item As Object
-    Dim objMailItem As Outlook.mailItem
-    Dim i As Long
+Private Sub ProcessFolderHistory(ByVal objFolder As Outlook.Folder, ByVal savePath As String, ByVal days As Long, ByVal fso As Object)
+    Dim filteredItems As Outlook.Items
+    Dim folderItems As Outlook.Items
     Dim cutoffDate As Date
+    Dim filterText As String
+    Dim itemObject As Object
+    Dim normalizedPath As String
+    Dim i As Long
 
-    ' 設定截止日期 (現在時間往前推 N 天)
+    On Error GoTo ErrorHandler
+
+    ' 路徑只在入口正規化一次，避免後續重複處理
+    normalizedPath = NormalizeFolderPath(savePath)
+    If Not EnsureFolderExists(normalizedPath, fso) Then Exit Sub
+
+    ' 只篩出最近 N 天的郵件，不掃整個資料夾
     cutoffDate = DateAdd("d", -days, Now)
+    filterText = BuildReceivedTimeFilter(cutoffDate)
 
-    ' 取得資料夾項目並按接收時間倒序排列 (從最新的開始)
-    Set sortedItems = objFolder.items
-    sortedItems.Sort "[ReceivedTime]", True
+    Set folderItems = objFolder.Items
+    Set filteredItems = folderItems.Restrict(filterText)
+    filteredItems.Sort "[ReceivedTime]", True
 
-    For i = 1 To sortedItems.count
-        Set Item = sortedItems(i)
-
-        ' 確保是信件
-        If TypeOf Item Is Outlook.mailItem Then
-            Set objMailItem = Item
-
-            ' 如果信件時間早於截止日期，因為已排序，後面都不用看了，直接跳出
-            If objMailItem.ReceivedTime < cutoffDate Then Exit For
-
-            ' 呼叫存檔函數（只下載 .xlsx）
-            ProcessEmailAttachments objMailItem, savePath
-        End If
+    For i = 1 To filteredItems.Count
+        Set itemObject = filteredItems.Item(i)
+        ' 統一交給附件處理程序
+        ProcessEmailAttachmentsInternal itemObject, normalizedPath, fso
     Next i
 
-    ' 清理物件
-    Set objMailItem = Nothing
-    Set Item = Nothing
-    Set sortedItems = Nothing
+CleanExit:
+    Set itemObject = Nothing
+    Set filteredItems = Nothing
+    Set folderItems = Nothing
+    Exit Sub
+
+ErrorHandler:
+    Debug.Print "ProcessFolderHistory error [" & objFolder.Name & "]: " & Err.Description
+    Resume CleanExit
 End Sub
 
 ' ==========================================
-' 共用函數: 處理附件儲存邏輯
-' 重點：只下載 .xlsx 格式的附件
-' 由 ThisOutlookSession 的各 _ItemAdd 事件呼叫
+' 新郵件事件的公開入口
+' 只處理 .xlsx 附件
+' 由 ThisOutlookSession 的 *_ItemAdd 事件呼叫
 ' ==========================================
-Public Sub ProcessEmailAttachments(Item As Object, strPath As String)
-    Dim objMail As Outlook.mailItem
+Public Sub ProcessEmailAttachments(ByVal Item As Object, ByVal strPath As String)
+    Dim fso As Object
+    Dim normalizedPath As String
+
+    On Error GoTo ErrorHandler
+
+    ' 單封郵件處理時，仍只建立一次 FSO 並重用到整個附件迴圈
+    normalizedPath = NormalizeFolderPath(strPath)
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    If Not EnsureFolderExists(normalizedPath, fso) Then Exit Sub
+    ProcessEmailAttachmentsInternal Item, normalizedPath, fso
+
+CleanExit:
+    Set fso = Nothing
+    Exit Sub
+
+ErrorHandler:
+    Debug.Print "ProcessEmailAttachments error: " & Err.Description
+    Resume CleanExit
+End Sub
+
+' ==========================================
+' 內部附件處理主程序
+' 啟動回補與新郵件事件都共用這一段
+' ==========================================
+Private Sub ProcessEmailAttachmentsInternal(ByVal Item As Object, ByVal folderPath As String, ByVal fso As Object)
+    Dim objMail As Outlook.MailItem
     Dim objAtt As Outlook.Attachment
     Dim strFileName As String
     Dim strFullFilePath As String
-    Dim fso As Object
 
-    ' 確保路徑結尾有反斜線
-    If Right(strPath, 1) <> "\" Then strPath = strPath & "\"
+    On Error GoTo ErrorHandler
 
-    Set fso = CreateObject("Scripting.FileSystemObject")
+    ' 只處理 MailItem；其他 Outlook 物件直接略過
+    If Item Is Nothing Then Exit Sub
+    If Not TypeOf Item Is Outlook.MailItem Then Exit Sub
 
-    ' 檢查目標資料夾是否存在，若不存在則建立
-    If Not fso.FolderExists(strPath) Then
-        On Error Resume Next
-        fso.CreateFolder strPath
-        If Err.Number <> 0 Then
-            Debug.Print "無法建立資料夾: " & strPath & " - " & Err.Description
-            Exit Sub
+    Set objMail = Item
+
+    ' 沒有附件就直接結束
+    If objMail.Attachments.Count = 0 Then Exit Sub
+
+    For Each objAtt In objMail.Attachments
+        strFileName = objAtt.FileName
+
+        If IsExcelWorkbook(strFileName, fso) Then
+            strFullFilePath = CombinePath(folderPath, strFileName)
+
+            If Not fso.FileExists(strFullFilePath) Then
+                ' 只有目標檔不存在時才下載，避免覆蓋
+                objAtt.SaveAsFile strFullFilePath
+                Debug.Print "Saved attachment: " & strFileName & " -> " & folderPath
+            Else
+                Debug.Print "Skipped existing attachment: " & strFileName
+            End If
         End If
-        On Error GoTo 0
-    End If
+    Next objAtt
 
-    ' 確保是郵件項目
-    If TypeOf Item Is Outlook.mailItem Then
-        Set objMail = Item
-
-        ' 檢查是否有附件
-        If objMail.Attachments.count > 0 Then
-            ' 遍歷所有附件
-            For Each objAtt In objMail.Attachments
-                strFileName = objAtt.fileName
-
-                ' ==========================================
-                ' 關鍵篩選：只處理 .xlsx 檔案
-                ' ==========================================
-                If LCase(Right(strFileName, 5)) = ".xlsx" Then
-                    strFullFilePath = strPath & strFileName
-
-                    ' 檢查檔案是否已存在
-                    If Not fso.FileExists(strFullFilePath) Then
-                        ' 檔案不存在，執行下載
-                        On Error Resume Next
-                        objAtt.SaveAsFile strFullFilePath
-
-                        If Err.Number = 0 Then
-                            Debug.Print "已下載: " & strFileName & " → " & strPath
-                        Else
-                            Debug.Print "儲存失敗: " & strFileName & " - " & Err.Description
-                        End If
-                        On Error GoTo 0
-                    Else
-                        ' 檔案已存在，跳過
-                        Debug.Print "跳過（已存在）: " & strFileName
-                    End If
-                Else
-                    ' 不是 .xlsx 檔案，跳過
-                    Debug.Print "跳過（非xlsx）: " & strFileName
-                End If
-            Next objAtt
-        End If
-    End If
-
-    ' 清理物件
-    Set fso = Nothing
+CleanExit:
     Set objAtt = Nothing
     Set objMail = Nothing
+    Exit Sub
+
+ErrorHandler:
+    Debug.Print "ProcessEmailAttachmentsInternal error: " & Err.Description
+    Resume CleanExit
 End Sub
+
+' ==========================================
+' 安全取得子資料夾
+' 若資料夾不存在或 Outlook 回傳錯誤，不往外丟錯，避免中斷事件流程
+' ==========================================
+Private Function GetChildFolder(ByVal parentFolder As Outlook.Folder, ByVal folderName As String) As Outlook.Folder
+    On Error Resume Next
+    Set GetChildFolder = parentFolder.Folders(folderName)
+    If Err.Number <> 0 Then
+        Debug.Print "GetChildFolder error [" & folderName & "]: " & Err.Description
+        Err.Clear
+    End If
+    On Error GoTo 0
+End Function
+
+' ==========================================
+' 建立 ReceivedTime 的 Restrict 篩選條件
+' Outlook Restrict 對日期格式較敏感，因此集中由這裡產生
+' ==========================================
+Private Function BuildReceivedTimeFilter(ByVal cutoffDate As Date) As String
+    BuildReceivedTimeFilter = "[ReceivedTime] >= '" & Format$(cutoffDate, "ddddd h:nn AMPM") & "'"
+End Function
+
+' ==========================================
+' 正規化資料夾路徑
+' 移除尾端多餘的 "\"，避免組路徑時出現重複分隔符號
+' ==========================================
+Private Function NormalizeFolderPath(ByVal rawPath As String) As String
+    Dim normalizedPath As String
+
+    normalizedPath = Trim$(rawPath)
+
+    Do While Len(normalizedPath) > 0 And Right$(normalizedPath, 1) = "\"
+        normalizedPath = Left$(normalizedPath, Len(normalizedPath) - 1)
+    Loop
+
+    NormalizeFolderPath = normalizedPath
+End Function
+
+' ==========================================
+' 確保目標資料夾存在
+' 若不存在則建立；建立失敗時回傳 False
+' ==========================================
+Private Function EnsureFolderExists(ByVal folderPath As String, ByVal fso As Object) As Boolean
+    On Error GoTo ErrorHandler
+
+    If Len(folderPath) = 0 Then Exit Function
+
+    If Not fso.FolderExists(folderPath) Then
+        fso.CreateFolder folderPath
+    End If
+
+    EnsureFolderExists = True
+    Exit Function
+
+ErrorHandler:
+    Debug.Print "EnsureFolderExists error [" & folderPath & "]: " & Err.Description
+End Function
+
+' ==========================================
+' 組出完整檔案路徑
+' ==========================================
+Private Function CombinePath(ByVal folderPath As String, ByVal fileName As String) As String
+    CombinePath = folderPath & "\" & fileName
+End Function
+
+' ==========================================
+' 判斷附件是否為 .xlsx
+' 使用 FSO 取副檔名，比直接切字串更穩定
+' ==========================================
+Private Function IsExcelWorkbook(ByVal fileName As String, ByVal fso As Object) As Boolean
+    IsExcelWorkbook = (LCase$(Trim$(fso.GetExtensionName(fileName))) = "xlsx")
+End Function
