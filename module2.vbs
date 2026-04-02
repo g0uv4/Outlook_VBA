@@ -19,6 +19,11 @@ Private Const FOLDER_SHIPPING_RAYMX As String = "Shipping Notice-Raymx"
 Private Const SAVE_PATH_PO_BACKLOG As String = "C:\Users\User\Documents\[VBA]PO Backlog"
 Private Const SAVE_PATH_SHIPPING As String = "C:\Users\User\Documents\[VBA]Shipping Notice"
 
+' 網路磁碟儲存位置
+' PO Backlog 與 Shipping Notice 各自對應到不同子資料夾
+Private Const NETWORK_PATH_PO_BACKLOG As String = "\\192.168.1.235\會議記錄\B2000\Shipping Notice & PO Backlog\PO Backlog"
+Private Const NETWORK_PATH_SHIPPING As String = "\\192.168.1.235\會議記錄\B2000\Shipping Notice & PO Backlog\Shipping Notice"
+
 ' ==========================================
 ' 啟動時回補最近 N 天內的 .xlsx 附件
 ' 由 ThisOutlookSession.Application_Startup() 呼叫
@@ -83,14 +88,16 @@ Private Sub ProcessFolderHistory(ByVal objFolder As Outlook.Folder, ByVal savePa
     Dim cutoffDate As Date
     Dim filterText As String
     Dim itemObject As Object
-    Dim normalizedPath As String
+    Dim rawTargetPaths As Collection
+    Dim targetPaths As Collection
     Dim i As Long
 
     On Error GoTo ErrorHandler
 
-    ' 路徑只在入口正規化一次，避免後續重複處理
-    normalizedPath = NormalizeFolderPath(savePath)
-    If Not EnsureFolderExists(normalizedPath, fso) Then Exit Sub
+    ' 先組出本機與網路的目標路徑，再過濾成實際可寫入的資料夾
+    Set rawTargetPaths = BuildTargetFolderPaths(savePath)
+    Set targetPaths = PrepareWritableTargetPaths(rawTargetPaths, fso)
+    If targetPaths.Count = 0 Then Exit Sub
 
     ' 只篩出最近 N 天的郵件，不掃整個資料夾
     cutoffDate = DateAdd("d", -days, Now)
@@ -103,13 +110,15 @@ Private Sub ProcessFolderHistory(ByVal objFolder As Outlook.Folder, ByVal savePa
     For i = 1 To filteredItems.Count
         Set itemObject = filteredItems.Item(i)
         ' 統一交給附件處理程序
-        ProcessEmailAttachmentsInternal itemObject, normalizedPath, fso
+        ProcessEmailAttachmentsInternal itemObject, targetPaths, fso
     Next i
 
 CleanExit:
     Set itemObject = Nothing
     Set filteredItems = Nothing
     Set folderItems = Nothing
+    Set rawTargetPaths = Nothing
+    Set targetPaths = Nothing
     Exit Sub
 
 ErrorHandler:
@@ -124,18 +133,23 @@ End Sub
 ' ==========================================
 Public Sub ProcessEmailAttachments(ByVal Item As Object, ByVal strPath As String)
     Dim fso As Object
-    Dim normalizedPath As String
+    Dim rawTargetPaths As Collection
+    Dim targetPaths As Collection
 
     On Error GoTo ErrorHandler
 
     ' 單封郵件處理時，仍只建立一次 FSO 並重用到整個附件迴圈
-    normalizedPath = NormalizeFolderPath(strPath)
     Set fso = CreateObject("Scripting.FileSystemObject")
 
-    If Not EnsureFolderExists(normalizedPath, fso) Then Exit Sub
-    ProcessEmailAttachmentsInternal Item, normalizedPath, fso
+    Set rawTargetPaths = BuildTargetFolderPaths(strPath)
+    Set targetPaths = PrepareWritableTargetPaths(rawTargetPaths, fso)
+    If targetPaths.Count = 0 Then Exit Sub
+
+    ProcessEmailAttachmentsInternal Item, targetPaths, fso
 
 CleanExit:
+    Set rawTargetPaths = Nothing
+    Set targetPaths = Nothing
     Set fso = Nothing
     Exit Sub
 
@@ -148,17 +162,18 @@ End Sub
 ' 內部附件處理主程序
 ' 啟動回補與新郵件事件都共用這一段
 ' ==========================================
-Private Sub ProcessEmailAttachmentsInternal(ByVal Item As Object, ByVal folderPath As String, ByVal fso As Object)
+Private Sub ProcessEmailAttachmentsInternal(ByVal Item As Object, ByVal targetPaths As Collection, ByVal fso As Object)
     Dim objMail As Outlook.MailItem
     Dim objAtt As Outlook.Attachment
     Dim strFileName As String
-    Dim strFullFilePath As String
 
     On Error GoTo ErrorHandler
 
     ' 只處理 MailItem；其他 Outlook 物件直接略過
     If Item Is Nothing Then Exit Sub
     If Not TypeOf Item Is Outlook.MailItem Then Exit Sub
+    If targetPaths Is Nothing Then Exit Sub
+    If targetPaths.Count = 0 Then Exit Sub
 
     Set objMail = Item
 
@@ -169,15 +184,7 @@ Private Sub ProcessEmailAttachmentsInternal(ByVal Item As Object, ByVal folderPa
         strFileName = objAtt.FileName
 
         If IsExcelWorkbook(strFileName, fso) Then
-            strFullFilePath = CombinePath(folderPath, strFileName)
-
-            If Not fso.FileExists(strFullFilePath) Then
-                ' 只有目標檔不存在時才下載，避免覆蓋
-                objAtt.SaveAsFile strFullFilePath
-                Debug.Print "Saved attachment: " & strFileName & " -> " & folderPath
-            Else
-                Debug.Print "Skipped existing attachment: " & strFileName
-            End If
+            SaveAttachmentToTargets objAtt, strFileName, targetPaths, fso
         End If
     Next objAtt
 
@@ -190,6 +197,119 @@ ErrorHandler:
     Debug.Print "ProcessEmailAttachmentsInternal error: " & Err.Description
     Resume CleanExit
 End Sub
+
+' ==========================================
+' 根據傳入的主要路徑，組出所有目標資料夾
+' 目前規則：
+'   1. 一定先存本機資料夾
+'   2. 若是 PO Backlog 或 Shipping Notice，再同步存到對應網路子資料夾
+' ==========================================
+Private Function BuildTargetFolderPaths(ByVal primaryPath As String) As Collection
+    Dim normalizedPrimaryPath As String
+    Dim secondaryPath As String
+
+    Set BuildTargetFolderPaths = New Collection
+
+    normalizedPrimaryPath = NormalizeFolderPath(primaryPath)
+    If Len(normalizedPrimaryPath) = 0 Then Exit Function
+
+    AddUniqueFolderPath BuildTargetFolderPaths, normalizedPrimaryPath
+
+    secondaryPath = ResolveSecondaryFolderPath(normalizedPrimaryPath)
+    If Len(secondaryPath) > 0 Then
+        AddUniqueFolderPath BuildTargetFolderPaths, secondaryPath
+    End If
+End Function
+
+' ==========================================
+' 將主要本機路徑對應到網路磁碟子資料夾
+' ==========================================
+Private Function ResolveSecondaryFolderPath(ByVal primaryPath As String) As String
+    Dim normalizedPrimaryPath As String
+
+    normalizedPrimaryPath = UCase$(NormalizeFolderPath(primaryPath))
+
+    If normalizedPrimaryPath = UCase$(NormalizeFolderPath(SAVE_PATH_PO_BACKLOG)) Then
+        ResolveSecondaryFolderPath = NormalizeFolderPath(NETWORK_PATH_PO_BACKLOG)
+    ElseIf normalizedPrimaryPath = UCase$(NormalizeFolderPath(SAVE_PATH_SHIPPING)) Then
+        ResolveSecondaryFolderPath = NormalizeFolderPath(NETWORK_PATH_SHIPPING)
+    End If
+End Function
+
+' ==========================================
+' 篩出真正可寫入的資料夾
+' 若某個目標資料夾建立失敗，僅略過該路徑，不影響其他路徑
+' ==========================================
+Private Function PrepareWritableTargetPaths(ByVal rawTargetPaths As Collection, ByVal fso As Object) As Collection
+    Dim onePath As Variant
+
+    Set PrepareWritableTargetPaths = New Collection
+    If rawTargetPaths Is Nothing Then Exit Function
+
+    For Each onePath In rawTargetPaths
+        If EnsureFolderExists(CStr(onePath), fso) Then
+            AddUniqueFolderPath PrepareWritableTargetPaths, CStr(onePath)
+        Else
+            Debug.Print "Skip unavailable target folder: " & CStr(onePath)
+        End If
+    Next onePath
+End Function
+
+' ==========================================
+' 附件儲存到所有目標資料夾
+' 每個路徑各自判斷是否已存在，彼此互不影響
+' ==========================================
+Private Sub SaveAttachmentToTargets(ByVal objAtt As Outlook.Attachment, ByVal fileName As String, ByVal targetPaths As Collection, ByVal fso As Object)
+    Dim onePath As Variant
+    Dim fullFilePath As String
+
+    For Each onePath In targetPaths
+        fullFilePath = CombinePath(CStr(onePath), fileName)
+
+        If Not fso.FileExists(fullFilePath) Then
+            On Error Resume Next
+            objAtt.SaveAsFile fullFilePath
+
+            If Err.Number = 0 Then
+                Debug.Print "Saved attachment: " & fileName & " -> " & CStr(onePath)
+            Else
+                Debug.Print "Save attachment failed [" & fullFilePath & "]: " & Err.Description
+                Err.Clear
+            End If
+            On Error GoTo 0
+        Else
+            Debug.Print "Skipped existing attachment: " & fileName & " -> " & CStr(onePath)
+        End If
+    Next onePath
+End Sub
+
+' ==========================================
+' 加入資料夾路徑前先去重，避免同一路徑被重複處理
+' ==========================================
+Private Sub AddUniqueFolderPath(ByVal targetPaths As Collection, ByVal folderPath As String)
+    If targetPaths Is Nothing Then Exit Sub
+    If Len(folderPath) = 0 Then Exit Sub
+    If FolderPathExists(targetPaths, folderPath) Then Exit Sub
+
+    targetPaths.Add folderPath
+End Sub
+
+' ==========================================
+' 檢查 Collection 中是否已存在相同資料夾路徑
+' Windows 路徑大小寫不敏感，因此用不區分大小寫比較
+' ==========================================
+Private Function FolderPathExists(ByVal targetPaths As Collection, ByVal folderPath As String) As Boolean
+    Dim onePath As Variant
+
+    If targetPaths Is Nothing Then Exit Function
+
+    For Each onePath In targetPaths
+        If StrComp(CStr(onePath), folderPath, vbTextCompare) = 0 Then
+            FolderPathExists = True
+            Exit Function
+        End If
+    Next onePath
+End Function
 
 ' ==========================================
 ' 安全取得子資料夾
