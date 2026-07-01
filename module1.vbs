@@ -7,6 +7,7 @@ Option Explicit
 ' ==========================================
 
 ' 設定異常通知收件人
+'Private Const ALERT_RECEIVER As String = "zolandli@gmitec.com;B2110@gmitec.com;julialiao@gmitec.com;rebeccaliu@gmitec.com;stephenlai@gmitec.com;julialiao@gmitec.com;kikowang@gmitec.com;allenwang@gmitec.com"
 Private Const ALERT_RECEIVER As String = "zolandli@gmitec.com;B2110@gmitec.com;julialiao@gmitec.com;rebeccaliu@gmitec.com;stephenlai@gmitec.com;julialiao@gmitec.com;kikowang@gmitec.com;allenwang@gmitec.com"
 
 
