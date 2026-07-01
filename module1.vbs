@@ -3,29 +3,43 @@ Option Explicit
 ' ==========================================
 ' 模組名稱：Realtek 庫存檢查工具 (VSR 背景直連版 - HTML Table)
 ' 版本狀態：將異常明細改為完整 HTML 表格呈現 (含標題列)
-' 更新日期：2026/02/11
+' 更新日期：2026/07/01
+'
+' 功能：
+' 1. 掃描 Shipping Notice-Realtek 資料夾
+' 2. 檢查附件 Excel / CSV 的 Date Code 是否超過一年
+' 3. 將異常明細整理為 HTML 表格
+' 4. 根據 Excel「部門」欄位產生信件開頭
+'
+' 部門 Dear 對照：
+' CN -> Dear Ivy, Katrina,
+' CM -> Dear Irene,
+' MM -> Dear Penny, Aries,
+' PC -> Dear Serena,
+' SI -> Dear Serena,
 ' ==========================================
 
 ' 設定異常通知收件人
-'Private Const ALERT_RECEIVER As String = "zolandli@gmitec.com;B2110@gmitec.com;julialiao@gmitec.com;rebeccaliu@gmitec.com;stephenlai@gmitec.com;julialiao@gmitec.com;kikowang@gmitec.com;allenwang@gmitec.com"
-Private Const ALERT_RECEIVER As String = "zolandli@gmitec.com;B2110@gmitec.com;julialiao@gmitec.com;rebeccaliu@gmitec.com;stephenlai@gmitec.com;julialiao@gmitec.com;kikowang@gmitec.com;allenwang@gmitec.com"
-
+Private Const ALERT_RECEIVER As String = "zolandli@gmitec.com;B2110@gmitec.com;B2200@gmitec.com;julialiao@gmitec.com;rebeccaliu@gmitec.com;stephenlai@gmitec.com;kikowang@gmitec.com;allenwang@gmitec.com"
 
 ' 指定檢查資料夾
 Private Const TARGET_FOLDER_NAME As String = "Shipping Notice-Realtek"
 
+' 範本固定欄位備援
+Private Const FALLBACK_DEPT_COL As Long = 4       ' D 欄：部門
+Private Const FALLBACK_DATECODE_COL As Long = 22 ' V 欄：Date Code
+
 ' === 功能 1：手動觸發 - 背景掃描指定資料夾 ===
 Public Sub Manual_Scan_Realtek_Folder_Now()
     Dim objNS As Outlook.NameSpace
-    Dim objInbox As Outlook.folder
-    Dim targetFolder As Outlook.folder
+    Dim objInbox As Outlook.Folder
+    Dim targetFolder As Outlook.Folder
     Dim items As Outlook.items
     Dim Item As Object
     Dim i As Integer
     Dim checkCount As Integer
     Dim limitDate As Date
     
-    ' 1. 取得目標資料夾
     Set objNS = Application.GetNamespace("MAPI")
     Set objInbox = objNS.GetDefaultFolder(olFolderInbox)
     
@@ -39,17 +53,14 @@ Public Sub Manual_Scan_Realtek_Folder_Now()
         Exit Sub
     End If
     
-    ' 2. 設定檢查範圍 (過去 7 天)
     limitDate = DateAdd("d", -0, Date)
     
-    ' 3. 取得信件並排序
     Set items = targetFolder.items
     items.Sort "[ReceivedTime]", True
     
     checkCount = 0
     
-    ' 4. 背景迴圈檢查
-    For i = 1 To items.count
+    For i = 1 To items.Count
         Set Item = items(i)
         
         If Item.ReceivedTime < limitDate Then Exit For
@@ -75,8 +86,7 @@ End Sub
 Public Sub Check_Realtek_Auto(Item As Object)
     If Not TypeOf Item Is Outlook.mailItem Then Exit Sub
     
-    ' 嚴格檢查：標題、寄件者、資料夾位置
-    If (InStr(1, Item.subject, "Realtek Shipping Notice", vbTextCompare) > 0) And _
+    If (InStr(1, Item.Subject, "Realtek Shipping Notice", vbTextCompare) > 0) And _
        (InStr(1, Item.SenderEmailAddress, "REALTEK", vbTextCompare) > 0) And _
        (Item.Parent.Name = TARGET_FOLDER_NAME) Then
         
@@ -84,25 +94,30 @@ Public Sub Check_Realtek_Auto(Item As Object)
     End If
 End Sub
 
-' === 核心邏輯：處理單一信件 (產出 HTML 表格) ===
+' === 核心邏輯：處理單一信件 ===
 Private Sub Process_Mail_Logic(msg As Outlook.mailItem)
-    Dim att As Outlook.Attachment
+    Dim att As Outlook.attachment
     Dim saveFolder As String
     Dim savePath As String
     Dim xlApp As Object
     Dim xlWb As Object
     Dim xlWs As Object
+    
     Dim lastRow As Long
-    Dim lastCol As Long ' 新增：最後一欄
+    Dim lastCol As Long
     Dim i As Long
-    Dim c As Long ' 新增：欄位迴圈
+    Dim c As Long
+    
     Dim dateCode As String
     Dim cellValue As String
     Dim calcDateStr As String
-    Dim colIndex As Integer
+    Dim dateCodeColIndex As Long
+    Dim deptColIndex As Long
+    Dim deptCode As String
+    Dim greetingText As String
+    Dim deptCodes As Object
     Dim isOldStock As Boolean
     
-    ' HTML 相關變數
     Dim htmlTable As String
     Dim tableHeader As String
     Dim tableRows As String
@@ -110,17 +125,23 @@ Private Sub Process_Mail_Logic(msg As Outlook.mailItem)
     
     On Error GoTo ErrorHandler
     
-    isOldStock = False
-    tableRows = ""
-    tableHeader = ""
-    
-    If msg.Attachments.count > 0 Then
+    If msg.Attachments.Count > 0 Then
         saveFolder = Environ("Temp") & "\"
         
         For Each att In msg.Attachments
-            If InStr(1, att.fileName, ".xls", vbTextCompare) > 0 Or InStr(1, att.fileName, ".csv", vbTextCompare) > 0 Then
+            If InStr(1, att.FileName, ".xls", vbTextCompare) > 0 Or _
+               InStr(1, att.FileName, ".csv", vbTextCompare) > 0 Then
                 
-                savePath = saveFolder & att.fileName
+                isOldStock = False
+                tableRows = ""
+                tableHeader = ""
+                htmlTable = ""
+                greetingText = "Dears,"
+                
+                Set deptCodes = CreateObject("Scripting.Dictionary")
+                deptCodes.CompareMode = vbTextCompare
+                
+                savePath = saveFolder & att.FileName
                 att.SaveAsFile savePath
                 
                 Set xlApp = CreateObject("Excel.Application")
@@ -128,48 +149,60 @@ Private Sub Process_Mail_Logic(msg As Outlook.mailItem)
                 Set xlWb = xlApp.Workbooks.Open(savePath, ReadOnly:=True)
                 Set xlWs = xlWb.Sheets(1)
                 
-                ' 找 Date Code 欄位
-                colIndex = 0
-                On Error Resume Next
-                colIndex = xlWs.Rows(1).Find(What:="Date Code", LookIn:=-4163, LookAt:=1).Column
-                On Error GoTo ErrorHandler
+                dateCodeColIndex = FindHeaderColumn(xlWs, "Date Code")
+                deptColIndex = FindHeaderColumn(xlWs, "部門")
                 
-                If colIndex > 0 Then
-                    lastRow = xlWs.Cells(xlWs.Rows.count, colIndex).End(-4162).Row
-                    ' 取得最後一欄 (為了抓整列資料)
-                    lastCol = xlWs.Cells(1, xlWs.Columns.count).End(-4159).Column ' xlToLeft
+                ' 如果欄位名稱找不到，使用 Realtek Shipping Notice 範本固定欄位備援
+                If dateCodeColIndex = 0 Then dateCodeColIndex = FALLBACK_DATECODE_COL
+                If deptColIndex = 0 Then deptColIndex = FALLBACK_DEPT_COL
+                
+                If dateCodeColIndex > 0 Then
+                    lastRow = xlWs.Cells(xlWs.Rows.Count, dateCodeColIndex).End(-4162).Row ' xlUp
+                    lastCol = xlWs.Cells(1, xlWs.Columns.Count).End(-4159).Column          ' xlToLeft
                     
-                    ' === 1. 建構 HTML 表頭 ===
                     tableHeader = "<tr style='background-color: #595959; color: white; font-weight: bold;'>"
+                    
                     For c = 1 To lastCol
-                        cellValue = Trim(xlWs.Cells(1, c).Value)
+                        cellValue = HtmlEncode(Trim(CStr(xlWs.Cells(1, c).value)))
                         If cellValue = "" Then cellValue = "&nbsp;"
-                        tableHeader = tableHeader & "<td style='padding: 5px; border: 1px solid black;'>" & cellValue & "</td>"
+                        
+                        tableHeader = tableHeader & "<td style='font-family: Noto Sans TC, Microsoft JhengHei, Arial, sans-serif; padding: 3px; border: 1px solid black; white-space: nowrap; vertical-align: middle; text-align: center;'>" & cellValue & "</td>"
+                        
                     Next c
+                    
                     tableHeader = tableHeader & "</tr>"
                     
-                    ' === 2. 檢查並建構內容列 ===
                     For i = 2 To lastRow
-                        dateCode = Trim(xlWs.Cells(i, colIndex).Value)
+                        dateCode = Trim(CStr(xlWs.Cells(i, dateCodeColIndex).value))
                         calcDateStr = ""
+                        
                         If Len(dateCode) >= 3 Then
                             If IsDateCodeTooOld(dateCode, calcDateStr) Then
                                 isOldStock = True
                                 
-                                ' 發現異常，開始組裝這一列的 HTML
-                                rowStyle = "background-color: #FFFFFF;" ' 預設白底
+                                If deptColIndex > 0 Then
+                                    deptCode = Trim(CStr(xlWs.Cells(i, deptColIndex).value))
+                                    
+                                    If deptCode <> "" Then
+                                        If Not deptCodes.Exists(UCase(deptCode)) Then
+                                            deptCodes.Add UCase(deptCode), True
+                                        End If
+                                    End If
+                                End If
+                                
+                                rowStyle = "background-color: #FFFFFF;"
                                 tableRows = tableRows & "<tr style='" & rowStyle & "'>"
                                 
                                 For c = 1 To lastCol
-                                    cellValue = Trim(xlWs.Cells(i, c).Value)
+                                    cellValue = HtmlEncode(Trim(CStr(xlWs.Cells(i, c).value)))
                                     If cellValue = "" Then cellValue = "&nbsp;"
                                     
-                                    ' 如果是 Date Code 欄位，標記紅色粗體
-                                    If c = colIndex Then
-                                        cellValue = "<span style='color: red; font-weight: bold;'>" & cellValue & " (" & calcDateStr & ")</span>"
+                                    If c = dateCodeColIndex Then
+                                        cellValue = "<span style='color: red; font-weight: bold;'>" & _
+                                                    cellValue & " (" & HtmlEncode(calcDateStr) & ")</span>"
                                     End If
                                     
-                                    tableRows = tableRows & "<td style='padding: 5px; border: 1px solid black;'>" & cellValue & "</td>"
+                                    tableRows = tableRows & "<td style='font-family: Noto Sans TC, Microsoft JhengHei, Arial, sans-serif; padding: 3px; border: 1px solid black; white-space: nowrap; vertical-align: middle;'>" & cellValue & "</td>"
                                 Next c
                                 
                                 tableRows = tableRows & "</tr>"
@@ -180,21 +213,25 @@ Private Sub Process_Mail_Logic(msg As Outlook.mailItem)
                 
                 xlWb.Close False
                 xlApp.Quit
+                
+                Set xlWs = Nothing
+                Set xlWb = Nothing
                 Set xlApp = Nothing
                 
-                ' === 結果處置 ===
                 If isOldStock Then
-                    ' 組合完整表格
-                    htmlTable = "<table style='border-collapse: collapse; border: 1px solid black; font-family: Calibri, sans-serif; font-size: 10pt; width: 100%;'>" & _
-                                tableHeader & tableRows & "</table>"
+                    htmlTable = "<table style='border-collapse: collapse; border: 1px solid black; font-family: Noto Sans TC, Microsoft JhengHei, Arial, sans-serif; font-size: 9pt; width: auto;'>" & _
+            tableHeader & tableRows & "</table>"
+                    greetingText = GetGreetingTextByDepartments(deptCodes)
                     
-                    msg.Categories = "庫存異常"
+                    msg.categories = "庫存異常"
                     msg.Save
-                    Call Send_Anomaly_Alert_HTML(msg.subject, att.fileName, htmlTable, savePath)
+                    
+                    Call Send_Anomaly_Alert_HTML(msg.Subject, att.FileName, htmlTable, savePath, greetingText)
                 End If
                 
                 If Dir(savePath) <> "" Then Kill savePath
                 
+                Set deptCodes = Nothing
             End If
         Next att
     End If
@@ -202,32 +239,44 @@ Private Sub Process_Mail_Logic(msg As Outlook.mailItem)
     Exit Sub
 
 ErrorHandler:
+    If Not xlWb Is Nothing Then
+        xlWb.Close False
+        Set xlWb = Nothing
+    End If
+    
     If Not xlApp Is Nothing Then
         xlApp.Quit
         Set xlApp = Nothing
     End If
-    Debug.Print "Error processing " & msg.subject & ": " & Err.Description
+    
+    Debug.Print "Error processing " & msg.Subject & ": " & Err.Description
+    
     If savePath <> "" Then
         If Dir(savePath) <> "" Then Kill savePath
     End If
 End Sub
 
-' === 建立並發送異常通知信 (HTML 版本) ===
-Private Sub Send_Anomaly_Alert_HTML(originalSubject As String, attName As String, htmlTableContent As String, attachmentPath As String)
+' === 建立並發送異常通知信 ===
+Private Sub Send_Anomaly_Alert_HTML(originalSubject As String, attName As String, htmlTableContent As String, attachmentPath As String, greetingText As String)
     Dim outApp As Object
     Dim outMail As Object
     Dim htmlBody As String
     
-    Set outApp = Application
-    Set outMail = outApp.CreateItem(0) ' 0 = olMailItem
+    If Trim(greetingText) = "" Then
+        greetingText = "Dears,"
+    End If
     
-    ' 建構 HTML 郵件內文
-    htmlBody = "<div style='font-family: Calibri, sans-serif; font-size: 11pt;'>" & _
-               "Dears,<br><br>" & _
-               "<b>Date Code 系統自動監控報告：</b><br>" & _
+    Set outApp = Application
+    Set outMail = outApp.CreateItem(0)
+    ' htmlBody = "<div style='font-family: Calibri, sans-serif; font-size: 11pt;'>" & _'
+    htmlBody = "<div style='font-family: Noto Sans TC, Microsoft JhengHei, Calibri, sans-serif; font-size: 10pt;'>" & _
+           "<div style='font-size: 14px; font-weight: bold; margin-bottom: 12px;'>" & _
+           HtmlEncode(greetingText) & _
+           "</div>" & _
+           "<b>Date Code 系統自動監控報告：</b><br>" & _
                "<ul>" & _
                "<li>偵測時間：" & Format(Now, "yyyy/mm/dd hh:mm") & "</li>" & _
-               "<li>附件來源：" & attName & "</li>" & _
+               "<li>附件來源：" & HtmlEncode(attName) & "</li>" & _
                "<li>判定標準：Date Code 日期早於 <span style='color: red;'>" & Format(DateAdd("yyyy", -1, Date), "yyyy/mm/dd") & "</span></li>" & _
                "</ul><br>" & _
                "<b>異常明細 (請確認 PSI 庫存狀態)：</b><br><br>" & _
@@ -239,8 +288,8 @@ Private Sub Send_Anomaly_Alert_HTML(originalSubject As String, attName As String
 
     With outMail
         .To = ALERT_RECEIVER
-        .subject = "[D/C異常警示] " & originalSubject
-        .htmlBody = htmlBody ' 使用 HTMLBody
+        .Subject = "[D/C異常警示] " & originalSubject
+        .htmlBody = htmlBody
         
         If attachmentPath <> "" Then
             If Dir(attachmentPath) <> "" Then
@@ -252,7 +301,89 @@ Private Sub Send_Anomaly_Alert_HTML(originalSubject As String, attName As String
     End With
 End Sub
 
-' === 判斷日期邏輯 ===
+' === 尋找表頭欄位 ===
+Private Function FindHeaderColumn(ws As Object, headerName As String) As Long
+    Dim foundCell As Object
+    
+    FindHeaderColumn = 0
+    
+    On Error Resume Next
+    Set foundCell = ws.Rows(1).Find(What:=headerName, LookIn:=-4163, LookAt:=1)
+    On Error GoTo 0
+    
+    If Not foundCell Is Nothing Then
+        FindHeaderColumn = foundCell.Column
+    End If
+End Function
+
+' === 根據 Excel「部門」欄位產生信件開頭 ===
+Private Function GetGreetingTextByDepartments(deptCodes As Object) As String
+    Dim nameDict As Object
+    
+    Set nameDict = CreateObject("Scripting.Dictionary")
+    nameDict.CompareMode = vbTextCompare
+    
+    If deptCodes Is Nothing Then
+        GetGreetingTextByDepartments = "Dears,"
+        Exit Function
+    End If
+    
+    ' 固定部門順序，避免 Excel 列順不同造成 Dear 名單順序飄動
+    If deptCodes.Exists("CN") Then
+        AddUniqueName nameDict, "Ivy"
+        AddUniqueName nameDict, "Katrina"
+    End If
+    
+    If deptCodes.Exists("CM") Then
+        AddUniqueName nameDict, "Irene"
+    End If
+    
+    If deptCodes.Exists("MM") Then
+        AddUniqueName nameDict, "Penny"
+        AddUniqueName nameDict, "Aries"
+    End If
+    
+    If deptCodes.Exists("PC") Then
+        AddUniqueName nameDict, "Serena"
+    End If
+    
+    If deptCodes.Exists("SI") Then
+        AddUniqueName nameDict, "Serena"
+    End If
+    
+    If nameDict.Count = 0 Then
+        GetGreetingTextByDepartments = "Dears,"
+    Else
+        GetGreetingTextByDepartments = "Dear " & JoinDictionaryKeys(nameDict, ", ") & ","
+    End If
+End Function
+
+' === 避免同一個人重複出現在 Dear 名單 ===
+Private Sub AddUniqueName(targetDict As Object, personName As String)
+    If Not targetDict.Exists(personName) Then
+        targetDict.Add personName, True
+    End If
+End Sub
+
+' === 將 Dictionary 的 Key 串成文字 ===
+Private Function JoinDictionaryKeys(targetDict As Object, delimiter As String) As String
+    Dim key As Variant
+    Dim result As String
+    
+    result = ""
+    
+    For Each key In targetDict.Keys
+        If result <> "" Then
+            result = result & delimiter
+        End If
+        
+        result = result & CStr(key)
+    Next key
+    
+    JoinDictionaryKeys = result
+End Function
+
+' === 判斷 Date Code 是否超過一年 ===
 Private Function IsDateCodeTooOld(dc As String, ByRef calcDateStr As String) As Boolean
     Dim yearChar As String
     Dim weekNum As Integer
@@ -261,7 +392,9 @@ Private Function IsDateCodeTooOld(dc As String, ByRef calcDateStr As String) As 
     Dim oneYearAgo As Date
     
     On Error GoTo CalcError
+    
     dc = Trim(dc)
+    
     If Len(dc) < 3 Then GoTo CalcError
     
     yearChar = UCase(Left(dc, 1))
@@ -278,8 +411,27 @@ Private Function IsDateCodeTooOld(dc As String, ByRef calcDateStr As String) As 
     Else
         IsDateCodeTooOld = False
     End If
+    
     Exit Function
+
 CalcError:
     IsDateCodeTooOld = False
     calcDateStr = "格式錯誤"
 End Function
+
+' === HTML 特殊字元處理，避免 Excel 內容破壞 HTML 表格 ===
+Private Function HtmlEncode(textValue As String) As String
+    Dim result As String
+    
+    result = textValue
+    result = Replace(result, "&", "&amp;")
+    result = Replace(result, "<", "&lt;")
+    result = Replace(result, ">", "&gt;")
+    result = Replace(result, """", "&quot;")
+    
+    HtmlEncode = result
+End Function
+
+
+
+
